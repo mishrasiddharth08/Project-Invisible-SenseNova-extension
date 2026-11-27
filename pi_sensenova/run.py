@@ -30,7 +30,7 @@ def release():
     for name, engine_name in (("pi_sensenova.engine", "ENGINE"), ("pi_sensenova.looped", "LOOPED_ENGINE")):
         module = sys.modules.get(name)
         engine = getattr(module, engine_name, None)
-        if engine is not None:
+        if engine is not None and engine.model is not None:
             engine.unload()
 
 

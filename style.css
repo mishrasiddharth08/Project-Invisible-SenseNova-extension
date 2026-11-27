@@ -1,4 +1,5 @@
 /* Only SenseNova-selected sessions hide the irrelevant native VAE/TE control. */
+body:not(.pi-u16-active) #pi_self_correct_t2i { display: none !important; }
 body.pi-sensenova-active #setting_sd_modules { display: none !important; }
 body.pi-sensenova-active #tab_txt2img .progressDiv,
 body.pi-sensenova-active #tab_img2img .progressDiv { display: none !important; }

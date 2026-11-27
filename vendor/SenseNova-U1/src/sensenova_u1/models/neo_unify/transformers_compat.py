@@ -17,7 +17,14 @@ try:
         return merge_with_config_defaults(capture_outputs(func))
 
 except ImportError:  # Transformers 4.x
-    from transformers.utils.generic import check_model_inputs as model_input_compat
+    from transformers.utils.generic import check_model_inputs
+
+    # 4.57.1 accepts the function directly; 4.57.3 requires calling the
+    # decorator factory first. Later 4.x releases support both forms.
+    if "func" in inspect.signature(check_model_inputs).parameters:
+        model_input_compat = check_model_inputs
+    else:
+        model_input_compat = check_model_inputs()
 
 
 @lru_cache(maxsize=None)
@@ -39,15 +46,17 @@ def causal_mask_kwargs(
 
     Transformers 4.57 uses ``input_embeds`` and ``cache_position`` while newer
     5.x releases use ``inputs_embeds`` and derive the cache position internally.
+    Transformers 5.24 also renamed ``past_key_values`` to ``cache``.
     """
     parameters = _parameter_names(mask_factory)
     embedding_parameter = "inputs_embeds" if "inputs_embeds" in parameters else "input_embeds"
+    cache_parameter = "cache" if "cache" in parameters else "past_key_values"
     candidates = {
         "config": config,
         embedding_parameter: inputs_embeds,
         "attention_mask": attention_mask,
         "cache_position": cache_position,
-        "past_key_values": past_key_values,
+        cache_parameter: past_key_values,
         "position_ids": position_ids,
     }
     return {name: value for name, value in candidates.items() if name in parameters}

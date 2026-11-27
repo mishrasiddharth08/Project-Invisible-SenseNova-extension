@@ -42,6 +42,7 @@ from . import accel
 LOGGER = logging.getLogger(__name__)
 
 ModelArtifactFormat = Literal["pretrained", "safetensors", "gguf"]
+ModelRuntimeFormat = Literal["auto", "pretrained", "bf16", "safetensors", "fp8", "int8-convrot", "gguf"]
 
 
 @dataclass(frozen=True)
@@ -283,6 +284,7 @@ def load_model_and_tokenizer(
     device_map: str | None = None,
     max_memory: str | dict[int | str, str] | None = None,
     for_offload: bool = False,
+    experts_implementation: str | None = None,
 ) -> tuple[nn.Module, Any]:
     """Build a SenseNova-U1 model + tokenizer pair.
 
@@ -308,6 +310,10 @@ def load_model_and_tokenizer(
     so a downstream layer-offload wrapper can manage CPU<->GPU movement
     itself. ``device_map`` is forced to ``None`` in this mode (with a warning)
     because accelerate's static placement is incompatible with dynamic offload.
+
+    ``experts_implementation="grouped_mm"`` opts MoE backbones into grouped
+    GEMM inference; ``"eager"`` selects the reference implementation (default
+    for configs without an explicit choice). Unsupported operands use eager.
     """
     from transformers import AutoConfig, AutoModel, AutoTokenizer
 
@@ -331,6 +337,14 @@ def load_model_and_tokenizer(
     )
     resources_path = _resolve_local_model_path(artifact.resources_path)
     config = AutoConfig.from_pretrained(resources_path)
+    if experts_implementation is not None:
+        if experts_implementation not in {"eager", "grouped_mm"}:
+            raise ValueError("experts_implementation must be 'eager' or 'grouped_mm'")
+        from ..models.neo_unify.configuration_neo_chat import NEOMoELLMConfig
+
+        llm_config = getattr(config, "llm_config", config)
+        if isinstance(llm_config, NEOMoELLMConfig):
+            llm_config.experts_implementation = experts_implementation
     check_checkpoint_compatibility(config)
     tokenizer = AutoTokenizer.from_pretrained(resources_path)
 
@@ -357,9 +371,85 @@ def load_model_and_tokenizer(
 
         model = AutoModel.from_pretrained(artifact.weights_path, **model_kwargs).eval()
         if not device_map and device is not None and not for_offload:
+            # Coalesce dense MoE expert weights while they are still on CPU.
+            # Their custom _apply then transfers two packed tensors per expert
+            # collection and avoids a first-forward GPU packing peak.
+            from ..models.neo_unify.modeling_qwen3_moe import prepare_moe_experts_for_inference
+
+            prepare_moe_experts_for_inference(model, device=device)
             model = model.to(device)
 
     return model, tokenizer
+
+
+def resolve_model_runtime_format(model_path: str, model_format: ModelRuntimeFormat = "auto") -> ModelRuntimeFormat:
+    """Resolve a runtime format without treating ComfyUI metadata as native quantization."""
+    valid = {"auto", "pretrained", "bf16", "safetensors", "fp8", "int8-convrot", "gguf"}
+    if model_format not in valid:
+        raise ValueError(f"model_format must be one of {sorted(valid)}, got {model_format!r}")
+    if model_format != "auto":
+        return model_format
+
+    suffix = Path(model_path).suffix.lower()
+    if suffix == ".gguf":
+        return "gguf"
+    if suffix in {".safetensors", ".sft"}:
+        try:
+            metadata = _read_safetensors_metadata(model_path)
+            spec = json.loads(metadata.get("quantization", "{}"))
+        except (OSError, RuntimeError, TypeError, ValueError, json.JSONDecodeError):
+            spec = {}
+        if spec.get("schema") == "sensenova-w8a8-v2" and spec.get("format") in {"fp8", "int8-convrot"}:
+            return spec["format"]
+        return "safetensors"
+    return "pretrained"
+
+
+def load_model_and_tokenizer_for_format(
+    model_path: str,
+    *,
+    model_format: ModelRuntimeFormat = "auto",
+    dtype: torch.dtype,
+    device: str | torch.device | None = None,
+    gguf_checkpoint: str | None = None,
+    model_resources: str | None = None,
+    device_map: str | None = None,
+    max_memory: str | dict[int | str, str] | None = None,
+    for_offload: bool = False,
+    experts_implementation: str | None = None,
+) -> tuple[nn.Module, Any]:
+    """Load a native U1 model through the standard or quantized runtime.
+
+    Native FP8 and INT8 checkpoints are full-device runtime artifacts and do
+    not support layer offload or a static ``device_map``. BF16, GGUF, HF
+    directories, and ordinary Safetensors continue through the existing
+    loader. ComfyUI per-module quantization markers are deliberately not
+    interpreted by this function.
+    """
+    resolved_format = resolve_model_runtime_format(model_path, model_format)
+    if resolved_format in {"fp8", "int8-convrot"}:
+        if for_offload or device_map:
+            raise ValueError(
+                f"native {resolved_format} checkpoints require full-device loading; "
+                "disable layer offload and device_map"
+            )
+        if device is None:
+            device = _default_device()
+        from .quant_runtime import load_quant
+
+        return load_quant(model_path, device)
+
+    return load_model_and_tokenizer(
+        model_path,
+        dtype=dtype,
+        device=device,
+        gguf_checkpoint=gguf_checkpoint,
+        model_resources=model_resources,
+        device_map=device_map,
+        max_memory=max_memory,
+        for_offload=for_offload,
+        experts_implementation=experts_implementation,
+    )
 
 
 def _load_from_safetensors(

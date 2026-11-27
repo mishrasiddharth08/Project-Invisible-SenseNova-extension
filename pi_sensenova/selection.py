@@ -20,7 +20,7 @@ def selected(p=None):
 
 def register():
     from modules import sd_models
-    known = {str(Path(c.filename).resolve()) for c in sd_models.checkpoints_list.values()}
+    known = {str(Path(c.filename).resolve()) for c in sd_models.checkpoints_list.copy().values()}
     for root in model_roots():
         if not root.is_dir():
             continue
@@ -41,9 +41,12 @@ def register():
             if not ((folder / "model.safetensors").is_file() or (folder / "model.safetensors.index.json").is_file()):
                 continue
             ci = sd_models.CheckpointInfo(str(config.resolve()))
-            ci.name = f"SenseNova / {folder.name}"
+            ci.name = f"SenseNova / {folder.relative_to(root).as_posix()}"
+            if ci.name in sd_models.checkpoints_list:
+                ci.name = f"{ci.name} [{folder.resolve()}]"
+            ci.short_title = ci.name
             ci.title = ci.name
-            ci.ids += [ci.name, str(folder.resolve()), str(config.resolve())]
+            ci.ids = [ci.name, str(folder.resolve()), str(config.resolve())]
             ci.register()
             known.add(str(config.resolve()))
 

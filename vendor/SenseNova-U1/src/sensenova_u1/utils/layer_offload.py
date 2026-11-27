@@ -38,6 +38,7 @@ import functools
 import itertools
 import logging
 import math
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -57,6 +58,7 @@ DEFAULT_FAST_VRAM_FRACTION = 0.90
 DEFAULT_FAST_VRAM_HEADROOM_GIB = 2.0
 DEFAULT_FAST_ACTIVATION_RESERVE_GIB = 4.0
 _PHASE_CALLBACK_ATTR = "_layer_offload_phase_callback"
+_CFG_BATCHING_BUDGET_ATTR = "_cfg_batching_activation_budget"
 _MISSING = object()
 # The prefix understanding path uses eager attention with a float32 additive
 # mask.  At its peak, BF16 scores, promoted/masked scores, and float32 softmax
@@ -152,10 +154,34 @@ def _unique_module_parameters(modules: tuple[nn.Module, ...]) -> tuple[nn.Parame
     return tuple(parameters)
 
 
+def _runtime_weight_cache_releasers(module: nn.Module) -> tuple[Callable[[], None], ...]:
+    if not isinstance(module, nn.Module):
+        return ()
+    return tuple(
+        release
+        for submodule in module.modules()
+        if callable(release := getattr(submodule, "release_stale_packed_weights", None))
+    )
+
+
+def _release_stale_runtime_weight_caches(module: nn.Module) -> None:
+    """Let optimized modules release caches invalidated by ``Parameter.data``.
+
+    Layer offload intentionally rebinds parameter storage instead of calling
+    ``Module.to``.  Runtime-packed MoE expert tensors are not registered
+    buffers (to preserve checkpoint keys), so without this hook an evicted
+    layer could retain its former GPU storage and defeat VRAM offload.
+    """
+
+    for release in _runtime_weight_cache_releasers(module):
+        release()
+
+
 class _PrefixWeightStore:
     """Keep pinned CPU backing for weights needed only before denoising."""
 
     def __init__(self, modules: tuple[nn.Module, ...], target_device: torch.device) -> None:
+        self._modules = modules
         self._target_device = target_device
         self._parameters = _unique_module_parameters(modules)
         self._pinned: dict[int, torch.Tensor] = {}
@@ -167,12 +193,16 @@ class _PrefixWeightStore:
             self._pinned[id(parameter)] = pinned
         for parameter in self._parameters:
             parameter.data = self._pinned[id(parameter)]
+        for module in self._modules:
+            _release_stale_runtime_weight_caches(module)
 
     def move_to_target(self) -> None:
         if self._on_target:
             return
         for parameter in self._parameters:
             parameter.data = self._pinned[id(parameter)].to(self._target_device, non_blocking=True)
+        for module in self._modules:
+            _release_stale_runtime_weight_caches(module)
         self._on_target = True
 
     def evict_to_cpu(self) -> None:
@@ -180,6 +210,8 @@ class _PrefixWeightStore:
             return
         for parameter in self._parameters:
             parameter.data = self._pinned[id(parameter)]
+        for module in self._modules:
+            _release_stale_runtime_weight_caches(module)
         self._on_target = False
 
     def parameter_ids(self) -> set[int]:
@@ -303,7 +335,12 @@ class _LayerStore:
         self._pin_device = target_device.type
 
         self._pinned: list[dict[str, torch.Tensor]] = []
-        self._tensor_groups: list[dict[str, str]] = []
+        # Module structure is fixed for the lifetime of an inference wrapper.
+        # Keep Parameter objects (not their changing .data views) so swaps and
+        # stream recording do not repeatedly walk hundreds of MoE submodules.
+        self._group_tensors: list[dict[str, list[tuple[str, torch.Tensor]]]] = []
+        self._group_bytes: list[dict[str, int]] = []
+        self._cache_releasers: list[tuple[Callable[[], None], ...]] = []
         self._resident_groups: list[set[str]] = []
         self._on_gpu: set[int] = set()
         self._managed_tensor_ids: set[int] = set()
@@ -312,13 +349,26 @@ class _LayerStore:
 
         for layer in layers:
             pinned: dict[str, torch.Tensor] = {}
+            tensor_groups = _partition_layer_tensor_names(layer)
+            grouped: dict[str, list[tuple[str, torch.Tensor]]] = {}
             for name, tensor in itertools.chain(layer.named_parameters(), layer.named_buffers()):
                 self._managed_tensor_ids.add(id(tensor))
                 pinned_tensor = tensor.data.pin_memory(device=self._pin_device)
                 tensor.data = pinned_tensor
                 pinned[name] = pinned_tensor
+                grouped.setdefault(tensor_groups[name], []).append((name, tensor))
+            releasers = _runtime_weight_cache_releasers(layer)
+            for release in releasers:
+                release()
             self._pinned.append(pinned)
-            self._tensor_groups.append(_partition_layer_tensor_names(layer))
+            self._group_tensors.append(grouped)
+            self._group_bytes.append(
+                {
+                    group: sum(pinned[name].numel() * pinned[name].element_size() for name, _ in tensors)
+                    for group, tensors in grouped.items()
+                }
+            )
+            self._cache_releasers.append(releasers)
             self._resident_groups.append(set())
 
     def _check_idx(self, idx: int) -> None:
@@ -329,7 +379,7 @@ class _LayerStore:
         self._check_idx(idx)
         if groups is None:
             return idx in self._on_gpu
-        return groups.issubset(self._resident_groups[idx])
+        return groups.intersection(self._group_tensors[idx]).issubset(self._resident_groups[idx])
 
     def move_to_gpu(
         self,
@@ -341,19 +391,19 @@ class _LayerStore:
     ) -> None:
         """Move layer *idx* parameters from pinned CPU to ``target_device``."""
         self._check_idx(idx)
-        missing_groups = groups - self._resident_groups[idx]
+        missing_groups = groups.intersection(self._group_tensors[idx]) - self._resident_groups[idx]
         if not missing_groups:
             return
         pinned = self._pinned[idx]
-        tensor_groups = self._tensor_groups[idx]
-        for name, param in itertools.chain(layer.named_parameters(), layer.named_buffers()):
-            group = tensor_groups.get(name, _GROUP_SHARED)
-            if name in pinned and group in missing_groups:
-                source = pinned[name]
-                param.data = source.to(self.target_device, non_blocking=non_blocking)
-                moved = source.numel() * source.element_size()
+        for group, tensors in self._group_tensors[idx].items():
+            if group in missing_groups:
+                for name, param in tensors:
+                    param.data = pinned[name].to(self.target_device, non_blocking=non_blocking)
+                moved = self._group_bytes[idx][group]
                 self._bytes_moved += moved
                 self._bytes_moved_by_group[group] += moved
+        for release in self._cache_releasers[idx]:
+            release()
         self._resident_groups[idx].update(missing_groups)
         self._on_gpu.add(idx)
 
@@ -366,13 +416,16 @@ class _LayerStore:
     ) -> None:
         """Swap layer *idx* parameters back to their pinned CPU copies."""
         self._check_idx(idx)
-        if idx not in self._on_gpu:
+        groups = groups.intersection(self._resident_groups[idx])
+        if not groups:
             return
         pinned = self._pinned[idx]
-        tensor_groups = self._tensor_groups[idx]
-        for name, param in itertools.chain(layer.named_parameters(), layer.named_buffers()):
-            if name in pinned and tensor_groups.get(name, _GROUP_SHARED) in groups:
-                param.data = pinned[name]
+        for group, tensors in self._group_tensors[idx].items():
+            if group in groups:
+                for name, param in tensors:
+                    param.data = pinned[name]
+        for release in self._cache_releasers[idx]:
+            release()
         self._resident_groups[idx].difference_update(groups)
         if not self._resident_groups[idx]:
             self._on_gpu.discard(idx)
@@ -385,11 +438,11 @@ class _LayerStore:
     ) -> list[torch.Tensor]:
         """Return tensors belonging to ``groups`` for stream recording."""
         self._check_idx(idx)
-        tensor_groups = self._tensor_groups[idx]
         return [
             tensor
-            for name, tensor in itertools.chain(layer.named_parameters(), layer.named_buffers())
-            if tensor_groups.get(name, _GROUP_SHARED) in groups
+            for group, tensors in self._group_tensors[idx].items()
+            if group in groups
+            for _name, tensor in tensors
         ]
 
     def transfer_stats(self) -> tuple[int, dict[str, int]]:
@@ -398,12 +451,7 @@ class _LayerStore:
     def group_nbytes(self, idx: int, group: str) -> int:
         """Return the pinned bytes belonging to one tensor group in a layer."""
         self._check_idx(idx)
-        tensor_groups = self._tensor_groups[idx]
-        return sum(
-            tensor.numel() * tensor.element_size()
-            for name, tensor in self._pinned[idx].items()
-            if tensor_groups.get(name, _GROUP_SHARED) == group
-        )
+        return self._group_bytes[idx].get(group, 0)
 
     def managed_tensor_ids(self) -> set[int]:
         return set(self._managed_tensor_ids)
@@ -413,7 +461,9 @@ class _LayerStore:
         for pinned_dict in self._pinned:
             pinned_dict.clear()
         self._pinned.clear()
-        self._tensor_groups.clear()
+        self._group_tensors.clear()
+        self._group_bytes.clear()
+        self._cache_releasers.clear()
         self._resident_groups.clear()
         self._on_gpu.clear()
         self._managed_tensor_ids.clear()
@@ -588,6 +638,7 @@ class LayerOffloadWrapper(nn.Module):
         self._audit_handle: torch.utils.hooks.RemovableHandle | None = None
         self._prefetcher: _AsyncPrefetcher | None = None
         self._active_groups: frozenset[str] | None = None
+        self._residency_available_bytes: int | None = None
         self._prefix_weight_store: _PrefixWeightStore | None = None
         self._previous_phase_callback: Any = _MISSING
         self._phase_callback_installed = False
@@ -683,16 +734,26 @@ class LayerOffloadWrapper(nn.Module):
 
     def _can_keep_resident(self, activation_reserve_bytes: int) -> bool:
         """Return whether current allocations plus workspace fit the fast watermark."""
-        allocated = int(self._accel.memory_allocated(self._target_device))
+        # Avoid flattening the entire allocator statistics dictionary twice
+        # per layer through memory_allocated()/memory_reserved(). Both CUDA
+        # and XPU expose the underlying nested statistics.
+        stats = self._accel.memory_stats_as_nested_dict(self._target_device)
+        allocated = int(stats.get("allocated_bytes", {}).get("all", {}).get("current", 0))
+        reserved = int(stats.get("reserved_bytes", {}).get("all", {}).get("current", 0))
         required_free_memory = self._resident_headroom_bytes + activation_reserve_bytes
         try:
-            driver_free_memory = int(self._accel.mem_get_info(self._target_device)[0])
+            if self._residency_available_bytes is None:
+                driver_free_memory = int(self._accel.mem_get_info(self._target_device)[0])
+                self._residency_available_bytes = driver_free_memory + reserved
+            # Refresh external memory pressure once per decoder forward;
+            # cudaMemGetInfo on every layer serializes weight prefetch and
+            # compute. Account for our own allocations on every layer below.
+            driver_free_memory = self._residency_available_bytes - reserved
             # cudaMallocAsync owns separate pools per stream in this wrapper;
             # cached blocks from the prefetch stream cannot be assumed usable
             # by attention work on the compute stream.
             reclaimable_cache = 0
             if not self._cuda_malloc_async:
-                reserved = int(self._accel.memory_reserved(self._target_device))
                 reclaimable_cache = max(reserved - allocated, 0)
             effective_free_memory = driver_free_memory + reclaimable_cache
         except Exception:  # pragma: no cover - backend-specific fallback
@@ -711,7 +772,10 @@ class LayerOffloadWrapper(nn.Module):
             if idx not in self._resident_generation_layers:
                 self._resident_generation_layers.add(idx)
                 self._resident_generation_bytes += group_bytes
-            return groups - {_GROUP_GENERATION}
+            # Shared tensors (including RoPE buffers) are needed on every
+            # forward too. Keeping only the branch would still trigger H2D
+            # copies and prefetch events for every resident layer.
+            return groups - {_GROUP_GENERATION, _GROUP_SHARED}
         if idx in self._resident_generation_layers:
             self._resident_generation_layers.remove(idx)
             self._resident_generation_bytes -= group_bytes
@@ -755,7 +819,7 @@ class LayerOffloadWrapper(nn.Module):
             if idx not in self._resident_understanding_layers:
                 self._resident_understanding_layers.add(idx)
                 self._resident_understanding_bytes += group_bytes
-            return groups - {_GROUP_UNDERSTANDING}
+            return groups - {_GROUP_UNDERSTANDING, _GROUP_SHARED}
         if idx in self._resident_understanding_layers:
             self._resident_understanding_layers.remove(idx)
             self._resident_understanding_bytes -= group_bytes
@@ -768,6 +832,8 @@ class LayerOffloadWrapper(nn.Module):
         active_groups_by_layer: dict[int, frozenset[str]] = {}
 
         def _pre_hook(module: nn.Module, args: Any, kwargs: dict[str, Any], *, idx: int) -> None:
+            if idx == 0:
+                self._residency_available_bytes = None
             groups = _required_tensor_groups(kwargs)
             active_groups_by_layer[idx] = groups
             if idx == 0 and _GROUP_UNDERSTANDING in groups and args and isinstance(args[0], torch.Tensor):
@@ -816,6 +882,8 @@ class LayerOffloadWrapper(nn.Module):
             groups = active_groups_by_layer.pop(idx, _ALL_TENSOR_GROUPS)
             groups_to_evict = self._understanding_groups_to_evict(idx, groups)
             groups_to_evict = self._generation_groups_to_evict(idx, groups_to_evict)
+            if not groups_to_evict:
+                return
             if self._async_mode and self._cuda_malloc_async:
                 # cudaMallocAsync slow-but-safe path: per-stream pools
                 # require alloc and free on the same stream. Since
@@ -904,6 +972,11 @@ class LayerOffloadWrapper(nn.Module):
 
     def _install_phase_callback(self) -> None:
         self._previous_phase_callback = self._model.__dict__.get(_PHASE_CALLBACK_ATTR, _MISSING)
+        self._previous_cfg_batching_budget = self._model.__dict__.get(_CFG_BATCHING_BUDGET_ATTR, _MISSING)
+        if self._keep_generation_resident:
+            # CFG must fit the workspace already reserved by fast residency;
+            # otherwise a larger batch could evict the weights it aims to reuse.
+            setattr(self._model, _CFG_BATCHING_BUDGET_ATTR, self._activation_reserve_bytes)
         setattr(self._model, _PHASE_CALLBACK_ATTR, self.set_inference_phase)
         self._phase_callback_installed = True
 
@@ -915,6 +988,11 @@ class LayerOffloadWrapper(nn.Module):
                 delattr(self._model, _PHASE_CALLBACK_ATTR)
         else:
             setattr(self._model, _PHASE_CALLBACK_ATTR, self._previous_phase_callback)
+        if self._previous_cfg_batching_budget is _MISSING:
+            self._model.__dict__.pop(_CFG_BATCHING_BUDGET_ATTR, None)
+        else:
+            setattr(self._model, _CFG_BATCHING_BUDGET_ATTR, self._previous_cfg_batching_budget)
+        self._previous_cfg_batching_budget = _MISSING
         self._previous_phase_callback = _MISSING
         self._phase_callback_installed = False
 

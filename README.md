@@ -1,8 +1,42 @@
-# Project Invisible — SenseNova U1.5 and Looped-DiT for Forge Neo
+# Project Invisible — SenseNova U1, U1.5, U1.6 and Looped-DiT for Forge Neo
 
 Select a SenseNova checkpoint in the normal Forge dropdown and press the
 normal Generate button. No discarded Stable Diffusion pass, second app,
 package upgrades or changes to Forge core.
+
+## Try U1.6
+
+1. Open **Get models · manual or automatic** and select **Official SenseNova U1.6 8B MoT**. Allow about 35 GB for the full checkpoint.
+2. Keep the complete folder together under `models/Stable-diffusion`. Refresh the checkpoint dropdown and choose the **SenseNova / …U1.6…** entry.
+3. In **txt2img**, enter a prompt and press **Generate**. Start with batch 1. For faithful poster lettering, turn **Natural photo details** off. Use **img2img** for single-image instruction edits.
+
+| U1.6 workflow | Settings |
+| --- | --- |
+| Standard image | Fast off, self-correction off. Start at 1024 × 1024, 50 steps, CFG 4. |
+| Infographic | Dense U1.6 base, txt2img. Enable **Advanced → U1.6 infographic self-correction**. Leave Fast and Think off. The model may review and redraw once. Forge saves the last completed result. |
+| Fast draft | Select the matching official **Python** 4-step or 8-step LoRA file in Advanced, enable Fast, set its exact step count and CFG 1. |
+| Low memory | Start with Auto. Native FP8 and INT8 ConvRot require full GPU residency and matching tokenizer/config alongside the single file. Packed GGUF uses the separate streaming path. |
+
+The official model card reports better aesthetic ratings and fewer infographic text errors. These are upstream results. Full-weight Forge image quality, GPU speed, VRAM and individual conversions still need measurement. Official U1.6 GGUF releases include Q4_0, Q6_K and Q8_0. INT4 ConvRot is unverified. Use the original sharded BF16 release first for self-correction. [Model and research](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT) · [Speed adapters](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-LoRAs) · [Pinned runtime](https://github.com/OpenSenseNova/SenseNova-U1/tree/d2d9bd1426670bc46b5a344b7da4b9a888b8d6df)
+
+**Compatibility checks, November 27.** 89 offline tests passed and one CUDA test was skipped. A tiny model built from the U1.6 config produced two images on CPU with identical final tensors when previews were switched on or off. Tiny U1 A3B base and SFT models exercised both expert branches and reloaded from shards. Four existing checkpoints passed local identification checks: U1.5 Q8_0 GGUF, tagged U1.5 INT8 ConvRot and Looped-DiT B16/B32.
+
+The catalogue also includes experimental U1 Infographic, Interleaved and 8-step-preview snapshots, and U1.5 Preview and TailSteer. These use the standard generation or instruction-edit route. Dedicated TailSteer controls and the full upstream chat workflow are outside this interface. A3B requires a complete local BF16 snapshot. Its quantized variants remain unverified.
+
+For dense txt2img with fully resident weights, the upstream runtime can batch guidance when its free-memory check passes. Offloaded and packed models keep sequential guidance. Forge preview updates use the sampler's existing pixels without retaining extra prediction tensors. To measure the effect on your card, compare the same checkpoint, size, prompt and seed after a warm-up. The console records generation time and peak allocated VRAM.
+
+```mermaid
+flowchart LR
+    A[Forge checkpoint dropdown] --> B[U1.6 txt2img]
+    A --> C[U1.6 img2img]
+    B --> D[Generate draft]
+    D --> E{Self-correction enabled?}
+    E -->|Yes| F[Review and optionally redraw]
+    E -->|No| G[Final image in Forge gallery]
+    F --> G
+    C --> H[Edit one source image]
+    H --> G
+```
 
 ## Model settings at a glance
 
@@ -10,6 +44,7 @@ package upgrades or changes to Forge core.
 
 | Choose | Use | Starting settings | Resources |
 | --- | --- | --- | --- |
+| U1 and U1.6 base | txt2img and experimental single-image edits | Start at 1024 × 1024, 50 steps, CFG 4 | Each release's own checkpoint folder |
 | SenseNova U1.5 base | txt2img; experimental instruction editing in img2img | 1024 x 1024, 50 steps, CFG 4 | Matching U1.5 config/tokenizer |
 | U1.5 official 8-step adapter | txt2img only | 8 steps, CFG 1; enable Fast | Base model plus official 8-step LoRA |
 | Looped-DiT B16 / B32 | txt2img only | 512 x 512, 100 steps, CFG 6, loop depth 4 | Complete local FLAN-T5-Large |
@@ -58,7 +93,7 @@ update at most once per second when a new step is available; the exact finished
 image is published after final processing. **Unload SenseNova** releases either
 engine. Switching checkpoints requests release at the next safe cancellation point.
 
-Documentation and UI guides refreshed **October 7, 2026**.
+U1.6 integration updated **November 27, 2026**. The illustrated U1.5 and Looped-DiT guides show the October UI.
 Validation recorded on October 6: 62 tests, including small-model CUDA sampling
 parity. This is not a full released-weight visual quality or speed benchmark.
 
@@ -90,11 +125,11 @@ changes 1024 to 2048 or retries at a lower resolution after an OOM. 2048 is
 closer to the published training buckets but costs substantially more work.
 
 Put weights in `models/Stable-diffusion`; subfolders work. Keep matching
-config/tokenizer files in the checkpoint's folder or its `SenseNova-resources`
-subfolder. You can explicitly choose a resources folder in Advanced.
+config/tokenizer files in the checkpoint's folder. The legacy `SenseNova-resources`
+subfolder is for U1.5. You can explicitly choose a matching resources folder in Advanced.
 Complete HF snapshots also appear in the normal dropdown.
 
-Open **Get models · manual or automatic** to choose official U1.5, community Q8 GGUF,
+Open **Get models · manual or automatic** to choose official U1, U1.5 or U1.6 snapshots, community U1.5 Q8 GGUF,
 or Looped-DiT B16/B32. Manual download is the default. Automatic download begins only
 after you click **Download selected model**; it also retrieves GGUF resources when
 needed. Existing files are kept. Refresh the checkpoint dropdown after downloading.
@@ -171,14 +206,14 @@ Sources: [Looped-DiT](https://github.com/OpenSenseNova/Looped-DiT),
   supply a fresh frame each second. Forge's preview-disable settings are honored.
   Preview copies are limited to 512 pixels on the longest side;
   final output keeps its requested resolution and exact sampling computation.
-- Normal generation remains full computation. Fast is an explicit official
-  adapter path requiring **8 steps and CFG 1–3**. The adapter is applied as a
+- Normal generation remains full computation. For U1.5, Fast uses its official
+  adapter with **8 steps and CFG 1–3**. U1.6 uses the recipe above. The adapter is applied as a
   removable runtime delta; it never overwrites quantized base weights.
 - Model files, resources, memory settings and adapter identity determine cache
   behavior. Switching to another checkpoint releases SenseNova before Forge runs.
 - The VAE / Text Encoder selector hides only while a SenseNova checkpoint is
   selected and returns for other models. Forge's native control is not removed.
-- The named official adapter in `models/Lora/SenseNova` is found automatically
+- The named U1.5 adapter in `models/Lora/SenseNova` is found automatically for that release
   when the adapter override is blank; no download is started.
 
 ## Compatibility

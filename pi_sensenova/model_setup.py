@@ -12,6 +12,14 @@ from pathlib import Path
 
 
 CATALOG = {
+    "Official SenseNova U1.6 8B MoT": {
+        "repo": "sensenova/SenseNova-U1.6-8B-MoT", "kind": "folder",
+        "target": "SenseNova-U1.6-8B-MoT", "version": "1.6",
+    },
+    "Official SenseNova U1 8B MoT": {
+        "repo": "sensenova/SenseNova-U1-8B-MoT", "kind": "folder",
+        "target": "SenseNova-U1-8B-MoT", "version": "1",
+    },
     "Looped-DiT B16 · finer detail": {
         "repo": "sensenova/Looped-DiT-B16", "kind": "looped",
         "file": "looped-dit-b16.pt", "target": "looped-dit-b16.pt",
@@ -24,14 +32,47 @@ CATALOG = {
         "repo": "sensenova/SenseNova-U1.5-8B-MoT",
         "kind": "folder",
         "target": "SenseNova-U1.5-8B-MoT",
+        "version": "1.5",
     },
     "SenseNova U1.5 8B MoT Q8 GGUF": {
         "repo": "realrebelai/SenseNova-U1.5-8B_GGUFs",
         "kind": "gguf",
         "file": "SenseNova-U1.5-8B-MoT-Q8_0.gguf",
         "target": "SenseNova-U1.5-8B-MoT-Q8_0.gguf",
+        "version": "1.5",
     },
 }
+
+# These official 8B checkpoints share the supported dense NEO/Qwen3 layout.
+# Download availability does not establish live generation validation.
+for _release, _suffix in (("1.5", "Preview"), ("1.5", "TailSteer"),
+                          ("1", "Infographic"), ("1", "Infographic-V2"),
+                          ("1", "Infographic-V3"), ("1", "Interleaved"),
+                          ("1", "8step-preview")):
+    _target = f"SenseNova-U{_release}-8B-MoT-{_suffix}"
+    CATALOG[f"Official SenseNova U{_release} 8B MoT {_suffix} (experimental)"] = {
+        "repo": f"sensenova/{_target}", "target": _target,
+        "kind": "folder", "version": _release,
+    }
+
+for _suffix in ("", "-SFT"):
+    _target = f"SenseNova-U1-A3B-MoT{_suffix}"
+    CATALOG[f"Official SenseNova U1 A3B MoT{_suffix} (experimental; large RAM requirement)"] = {
+        "repo": f"sensenova/{_target}", "target": _target,
+        "kind": "folder", "version": "1", "architecture": "qwen3_moe",
+    }
+
+UNSUPPORTED_MODELS = {}  # Quantized A3B artifacts are not catalogued or validated.
+
+for _quant in ("Q4_0", "Q6_K", "Q8_0", "BF16", "FP8-E4M3FN-W8A8", "INT8-ConvRot-W8A8"):
+    _gguf = _quant.startswith("Q")
+    _filename = (f"SenseNova-U1.6-8B-MoT-{_quant}.gguf" if _gguf
+                 else f"SenseNova-U1.6-{_quant}.safetensors")
+    CATALOG[f"Official SenseNova U1.6 {_quant} (generation unverified)"] = {
+        "repo": "sensenova/SenseNova-U1.6-8B-MoT-" + ("GGUF" if _gguf else "Native"),
+        "kind": "artifact", "file": _filename, "target": Path(_filename).stem,
+        "version": "1.6", "generation_verified": False,
+    }
 
 OFFICIAL_REPO = "sensenova/SenseNova-U1.5-8B-MoT"
 RESOURCE_TARGET = "SenseNova-resources"
@@ -70,7 +111,13 @@ def instructions(name: str) -> str:
     if item["kind"] == "folder":
         target = root / item["target"]
         return (f"Download **https://huggingface.co/{item['repo']}** and place the complete model in "
-                f"`{target}`. Python files are not needed.")
+                f"`{target}`. Keep its own config/tokenizer together with the weights; "
+                "do not mix resources or adapters from another release. Python files are not needed.")
+    if item["kind"] == "artifact":
+        target = root / item["target"]
+        return (f"Download only **{item['file']}** plus config/tokenizer files from "
+                f"**https://huggingface.co/{item['repo']}** into `{target}`. "
+                "Each option has its own folder. Generation with this exact conversion is unverified.")
     target = root / item["target"]
     resources = root / RESOURCE_TARGET
     return (f"Download **https://huggingface.co/{item['repo']}/blob/main/{item['file']}** to `{target}`. "
@@ -86,6 +133,10 @@ def _install_snapshot(snapshot_download, repo: str, revision: str, target: Path,
     snapshot_download(repo_id=repo, revision=revision, local_dir=str(staged),
                       allow_patterns=patterns)
     validator(staged)
+    # Config architecture alone cannot distinguish U1.5 from U1.6.
+    if repo.startswith("sensenova/SenseNova-U1"):
+        (staged / "sensenova-source.json").write_text(
+            json.dumps({"repo": repo, "revision": revision}), encoding="utf-8")
     os.rename(staged, target)
 
 
@@ -103,14 +154,24 @@ def _validate_model(folder: Path) -> None:
         missing = [name for name in names if not (index.parent / name).is_file()]
         if missing:
             raise RuntimeError(f"Missing safetensors shard: {missing[0]}")
+    _validate_resources(folder)
+
+
+def _validate_artifact(folder: Path, filename: str) -> None:
+    _validate_resources(folder)
+    from .detect import is_ours, resolve
+    path = folder / filename
+    if not path.is_file() or not is_ours(path):
+        raise RuntimeError("Downloaded checkpoint has no valid SenseNova tensor signature.")
+    resolve(path, str(folder))
 
 
 def _validate_resources(folder: Path) -> None:
     required = (folder / "config.json", folder / "tokenizer_config.json")
     if not all(path.is_file() for path in required):
         raise RuntimeError("SenseNova resources need config.json and tokenizer_config.json.")
-    vocab = ("tokenizer.json", "tokenizer.model", "vocab.json", "vocab.txt")
-    if not any((folder / name).is_file() for name in vocab):
+    if not ((folder / "tokenizer.json").is_file() or
+            ((folder / "vocab.json").is_file() and (folder / "merges.txt").is_file())):
         raise RuntimeError("SenseNova resources are missing tokenizer vocabulary files.")
 
 
@@ -166,6 +227,11 @@ def download(name: str):
                 if not is_looped(staged_file):
                     raise RuntimeError("Downloaded checkpoint does not match Looped-DiT EMA/config signatures.")
                 os.rename(staged_file, target)
+            elif item["kind"] == "artifact":
+                yield "Downloading selected weight and matching resources; generation remains unverified…"
+                _install_snapshot(snapshot_download, item["repo"], revision,
+                                  root / item["target"], [item["file"], *RESOURCE_PATTERNS], staging,
+                                  lambda folder: _validate_artifact(folder, item["file"]))
             elif item["kind"] == "folder":
                 yield "Downloading selected model…"
                 _install_snapshot(snapshot_download, item["repo"], revision,

@@ -45,6 +45,8 @@ class ModelSetupTests(unittest.TestCase):
             folder.mkdir(parents=True)
             (folder / "config.json").write_text("{}", encoding="utf-8")
             (folder / "model.safetensors").write_bytes(b"weights")
+            (folder / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+            (folder / "tokenizer.json").write_text("{}", encoding="utf-8")
         hub.snapshot_download = MagicMock(side_effect=snapshot)
         with patch.dict(sys.modules, {"huggingface_hub": hub}):
             statuses = list(model_setup.download("Official SenseNova U1.5 8B MoT"))

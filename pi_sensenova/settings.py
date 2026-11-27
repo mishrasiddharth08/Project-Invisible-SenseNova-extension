@@ -2,8 +2,8 @@
 from dataclasses import dataclass
 import math
 
-UI_KEYS = ("resources", "memory", "fast", "adapter", "natural", "think", "shift", "degrid", "loop_depth")
-DEFAULTS = ("", "Auto", False, "", True, False, 3.0, False, 4)
+UI_KEYS = ("resources", "memory", "fast", "adapter", "natural", "think", "shift", "degrid", "loop_depth", "self_correct")
+DEFAULTS = ("", "Auto", False, "", True, False, 3.0, False, 4, False)
 NATURAL = (
     "Photographic treatment: natural skin texture with visible pores and fine facial hair, "
     "subtle irregularities, realistic fabric weave and material texture, physically plausible "
@@ -23,6 +23,7 @@ class Settings:
     shift: float = 3.0
     degrid: bool = False
     loop_depth: int = 4
+    self_correct: bool = False
 
     @classmethod
     def from_ui(cls, values):
@@ -30,9 +31,13 @@ class Settings:
             values = (*values, False)
         if len(values) == 8:
             values = (*values, 4)
+        if len(values) == 9:
+            values = (*values, False)
         if len(values) != len(UI_KEYS):
             raise ValueError("SenseNova controls changed; fully restart Forge before generating.")
         result = cls(**dict(zip(UI_KEYS, values)))
+        if not isinstance(result.self_correct, bool):
+            raise ValueError("Self-correction must be enabled or disabled.")
         if not isinstance(result.degrid, bool):
             raise ValueError("DeGrid must be enabled or disabled.")
         if isinstance(result.loop_depth, bool) or not float(result.loop_depth).is_integer() or not 1 <= int(result.loop_depth) <= 16:

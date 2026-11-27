@@ -5,7 +5,8 @@ from pathlib import Path
 from .engine import ENGINE, LOCK, Cancelled
 from .settings import compose, dimensions
 from .live import LiveProgress
-from .detect import is_looped
+from .detect import is_looped, release_version
+from .speed import validate_speed
 
 
 def generate(p, checkpoint, settings):
@@ -36,16 +37,27 @@ def generate(p, checkpoint, settings):
         if count < 1:
             raise ValueError("Image count must be positive.")
         processing.fix_seed(p)
-        base_seed = int(p.seed)
+        if isinstance(p.seed, list):
+            if len(p.seed) != count:
+                raise ValueError("Seed list length must match the requested image count.")
+            batch_seeds = [int(processing.get_fixed_seed(s)) for s in p.seed]
+        else:
+            batch_seeds = [(int(p.seed) + i) % 4294967294 for i in range(count)]
+        base_seed = batch_seeds[0]
         steps, cfg = int(p.steps), float(p.cfg_scale)
         if looped and (settings.fast or settings.think or settings.adapter):
             raise ValueError("Disable U1.5 fast adapter and Think mode, and clear the adapter path for Looped-DiT.")
+        checkpoint_path = Path(checkpoint)
+        version = release_version(checkpoint_path.parent if checkpoint_path.name == 'config.json' else checkpoint_path)
+        if settings.self_correct and version != '1.6':
+            raise ValueError('Self-correction requires an identified SenseNova U1.6 checkpoint.')
         if settings.fast:
-            if steps != 8 or not 1 <= cfg <= 3:
-                raise ValueError("The official Fast adapter needs Steps 8 and CFG 1–3. Set these in the normal Forge controls.")
+            validate_speed(version, settings.adapter, steps, cfg)
         if steps < 1 or not 1 <= cfg <= 20:
             raise ValueError("SenseNova requires at least one step and CFG between 1 and 20.")
         sources = getattr(p, "init_images", None) or []
+        if settings.self_correct and (sources or looped or settings.fast or settings.think):
+            raise ValueError("Self-correction requires U1.6 base txt2img with Fast and Think disabled.")
         if sources and looped:
             raise ValueError("Looped-DiT supports text-to-image only. Select SenseNova U1.5 for editing.")
         if sources and settings.fast:
@@ -70,8 +82,9 @@ def generate(p, checkpoint, settings):
         state = shared.state
         if state.interrupted or state.skipped:
             raise Cancelled("Generation was stopped before model loading.")
+        planned_steps = steps * (2 if settings.self_correct else 1)
         state.job_count = count
-        state.sampling_steps = steps
+        state.sampling_steps = planned_steps
         state.sampling_step = 0
         state.textinfo = f"Loading {model_label} checkpoint…"
         state.pi_sensenova_progress = dict(current=0.0, overall=0.0, image=1, count=count)
@@ -101,10 +114,10 @@ def generate(p, checkpoint, settings):
                 state.skipped = False
                 state.nextjob()
                 continue
-            seed = (base_seed + index) % 4294967294
+            seed = batch_seeds[index]
             state.job = f"SenseNova {index + 1}/{count}"
             try:
-                with LiveProgress(state, shared.opts, index, count, steps, defer_final=True) as live:
+                with LiveProgress(state, shared.opts, index, count, planned_steps, defer_final=True) as live:
                     generated = engine.generate(prompt=prompt, width=width, height=height, steps=steps,
                                                 cfg=cfg, seed=seed, settings=settings,
                                                 source=sources[0] if sources else None, callback=live.update,
@@ -141,6 +154,8 @@ def generate(p, checkpoint, settings):
                             f"Loop depth: {int(settings.loop_depth)}, Memory: {engine.mode}, "
                             f"Natural photo: {settings.natural}, DeGrid: {settings.degrid}, "
                             f"Runtime: {engine.metrics.get('upstream_revision', '')}")
+                if settings.self_correct:
+                    info += ", U1.6 self-correction: enabled"
                 image.info["parameters"] = info
                 if shared.opts.samples_save and not p.do_not_save_samples:
                     host_images.save_image(image, p.outpath_samples, "", seed=seed, prompt=prompt,
@@ -149,7 +164,7 @@ def generate(p, checkpoint, settings):
                 infos.append(info)
                 seeds.append(seed)
                 completed_prompts.append(prompt)
-                live.publish_final(image, steps)
+                live.publish_final(image, planned_steps)
             state.nextjob()
         p.sampler_name = f"{model_label} Euler"
         p.all_prompts = completed_prompts or prompts[:1]

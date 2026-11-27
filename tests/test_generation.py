@@ -52,6 +52,23 @@ class GenerationTests(unittest.TestCase):
         self.assertEqual(len(self.saved), 1)
         self.assertEqual(self.fake.generate.call_count, 2)
 
+    def test_api_seed_list_respects_image_order(self):
+        sys.modules["modules"].processing.get_fixed_seed = lambda seed: seed
+        self.p.seed = [16, 12, 8, 4]
+        result = generate(self.p, "model.gguf", Settings())
+        self.assertEqual(result.all_seeds, self.p.seed)
+
+    def test_self_correction_gate_precedes_model_load(self):
+        with self.assertRaisesRegex(ValueError, "U1.6"):
+            generate(self.p, "SenseNova-U1.5-8B-MoT", Settings(self_correct=True))
+        self.fake.load.assert_not_called()
+
+    def test_correction_metadata_and_final_progress(self):
+        self.p.batch_size = self.p.n_iter = 1
+        result = generate(self.p, "SenseNova-U1.6-8B-MoT", Settings(self_correct=True))
+        self.assertIn("U1.6 self-correction: enabled", result.info)
+        self.assertEqual(self.state.pi_sensenova_progress["overall"], 1.0)
+
     def test_stop_keeps_completed_images(self):
         self.fake.generate.side_effect = [[Image.new("RGB", (1024, 1024))], Cancelled("Stopped")]
         result = generate(self.p, "model.gguf", Settings())

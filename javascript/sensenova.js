@@ -25,6 +25,9 @@
             if ((checkpoint.querySelector("input")?.value || "") !== next) { signature = null; return; }
             if (current === request) {
                 document.body.classList.toggle("pi-sensenova-active", state.active === true);
+                document.body.classList.toggle("pi-u16-active", state.u16 === true);
+                const correction = root().querySelector("#pi_self_correct_t2i input");
+                if (!state.u16 && correction?.checked) correction.click();
                 document.body.classList.toggle("pi-looped-active", state.active === true && state.looped === true);
                 for (const tab of ["txt2img", "img2img"]) {
                     let box = root().querySelector(`#sn-progress-${tab}`);

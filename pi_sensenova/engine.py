@@ -11,11 +11,11 @@ from pathlib import Path
 import torch
 
 from .adapters import RuntimeAdapter
-from .detect import identity, resolve, header
+from .detect import identity, resolve, header, native_quant_format
 from .settings import memory_mode
 
 LOCK = threading.RLock()
-UPSTREAM_REVISION = "f9e5a684262efd5c49c9239735fe269ffb984045"
+UPSTREAM_REVISION = "d2d9bd1426670bc46b5a344b7da4b9a888b8d6df"
 
 
 class Cancelled(RuntimeError):
@@ -36,27 +36,14 @@ def upstream():
 
 
 @contextlib.contextmanager
-def progress(model, total, callback, preview_callback=None):
+def progress(model, total, callback, preview_callback=None, check_text=False):
     """The pinned official sampler unpatchifies once per completed flow step."""
     missing = object()
     previous = model.__dict__.get("unpatchify", missing)
     original = model.unpatchify
     completed = 0
-    estimate = None
-    predictor = getattr(model, "_t2i_predict_v", None)
-    previous_predictor = model.__dict__.get("_t2i_predict_v", missing)
-
-    def predict(*args, **kwargs):
-        nonlocal estimate
-        velocity = predictor(*args, **kwargs)
-        if estimate is None:
-            # First pass is the conditioned image prediction. Flow advances
-            # from t=0 (noise) to t=1 (clean RGB): x_clean = z + (1-t)*v.
-            estimate = (args[5].detach(), args[4].detach(), velocity.detach())
-        return velocity
-
     def wrapped(*args, **kwargs):
-        nonlocal completed, estimate
+        nonlocal completed
         # Cancel before allocating even the cheap pixel reshape.
         if callback(completed, total):
             raise Cancelled("Generation stopped; incomplete image discarded.")
@@ -69,26 +56,24 @@ def progress(model, total, callback, preview_callback=None):
                 # Real evolving pixels: noise to the exact final sample.
                 return result
             preview_callback(frame, completed, total)
-        estimate = None
         return result
 
     model.unpatchify = wrapped
-    if preview_callback is not None and callable(predictor):
-        model._t2i_predict_v = predict
+    def before_text(module, args):
+        if callback(completed, total):
+            raise Cancelled("Generation stopped during text review.")
+    text_handle = model.language_model.register_forward_pre_hook(before_text) if check_text else None
     try:
         if callback(0, total):
             raise Cancelled("Generation stopped before sampling.")
         yield
     finally:
+        if text_handle is not None:
+            text_handle.remove()
         if previous is missing:
             del model.unpatchify
         else:
             model.unpatchify = previous
-        if preview_callback is not None and callable(predictor):
-            if previous_predictor is missing:
-                del model._t2i_predict_v
-            else:
-                model._t2i_predict_v = previous_predictor
 
 
 def to_images(tensor):
@@ -109,8 +94,11 @@ class Engine:
         self.adapter = RuntimeAdapter()
         self.metrics = {}
         self.release_requested = threading.Event()
+        self.release_epoch = 0
 
     def request_unload(self):
+        self.release_epoch += 1
+        self.release_requested.set()
         if self.model is None:
             return
         target = weakref.ref(self.model)
@@ -139,11 +127,14 @@ class Engine:
                 torch.cuda.empty_cache()
 
     def load(self, path, settings):
+        release_epoch = self.release_epoch
         utils = upstream()
         p, resources, weight_bytes = resolve(path, settings.resources)
         if not torch.cuda.is_available():
             raise RuntimeError("SenseNova generation needs a compatible CUDA GPU.")
-        key = (identity(p), identity(resources), settings.memory)
+        checkpoint_key = identity(p)
+        resource_key = checkpoint_key if p == resources else identity(resources, resources_only=True)
+        key = (checkpoint_key, resource_key, settings.memory)
         if self.model is not None and self.key == key:
             return
         self.unload()
@@ -153,8 +144,15 @@ class Engine:
         torch.cuda.reset_peak_memory_stats()
         start = time.perf_counter()
         try:
-            quantized = p.suffix == ".safetensors" and any(k.endswith(".comfy_quant") for k in header(p))
-            if p.suffix == ".gguf":
+            tensors = header(p) if p.suffix.lower() in (".safetensors", ".sft") else {}
+            native_format = native_quant_format(tensors)
+            quantized = any(k.endswith(".comfy_quant") for k in tensors)
+            if native_format:
+                if self.mode != "full":
+                    raise ValueError("Native W8A8 needs full GPU residency. Use a smaller GGUF for offloading.")
+                self.model, self.tokenizer = utils.load_model_and_tokenizer_for_format(
+                    str(p), model_format=native_format, dtype=torch.bfloat16, device="cuda")
+            elif p.suffix == ".gguf":
                 from .gguf import load
                 self.model, self.tokenizer = load(p, resources, "cuda" if self.mode == "full" else "cpu")
             elif quantized:
@@ -167,6 +165,8 @@ class Engine:
                 )
             self.model.eval()
             self.model.requires_grad_(False)
+            if self.release_epoch != release_epoch:
+                raise Cancelled("Checkpoint selection changed during loading.")
             if p.suffix == ".gguf":
                 from .compat import repair_gguf_dtype_sentinels
                 repaired = repair_gguf_dtype_sentinels(self.model)
@@ -223,21 +223,42 @@ class Engine:
             if source is not None and settings.fast:
                 raise ValueError("The official 8-step adapter is text-to-image only; disable Fast for editing.")
             self.configure_adapter(settings)
+            self_correct = bool(getattr(settings, "self_correct", False))
+            total_steps = steps * (2 if self_correct else 1)
+            if self_correct:
+                from .detect import release_version
+                if release_version(self.key[0][0]) != "1.6" or settings.fast:
+                    raise ValueError("Self-correction requires a U1.6 base checkpoint with Fast disabled.")
+                head = getattr(getattr(self.model.language_model, "lm_head", None), "weight", None)
+                if head is None or any(hasattr(m, "quant_format") or type(m).__name__ in {"GGUFLinear", "QuantLinear"} for m in self.model.modules()):
+                    raise ValueError("Self-correction requires the complete dense U1.6 language head.")
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             started = time.perf_counter()
             try:
-                with self.offload() as model, torch.inference_mode(), progress(model, steps, callback, preview_callback):
+                with self.offload() as model, torch.inference_mode(), progress(model, total_steps, callback, preview_callback, check_text=self_correct):
                     kwargs = dict(image_size=(width, height), num_steps=steps, cfg_scale=cfg,
                                   timestep_shift=float(settings.shift), cfg_norm="none", cfg_interval=(0, 1),
                                   batch_size=1, seed=seed, think_mode=settings.think)
-                    if source is None:
+                    if self_correct:
+                        from sensenova_u1.models.neo_unify.utils import SYSTEM_MESSAGE_FOR_GEN
+                        kwargs.pop("batch_size")
+                        kwargs["think_mode"] = False
+                        _, revisions = model.interleave_gen(
+                            self.tokenizer, prompt, images=[source.convert("RGB")] if source is not None else [],
+                            max_images=2, system_message=SYSTEM_MESSAGE_FOR_GEN, verbose=False, **kwargs)
+                        if not revisions:
+                            raise RuntimeError("Self-correction returned no complete image.")
+                        result = revisions[-1]
+                    elif source is None:
                         if settings.think and getattr(getattr(model.language_model, "lm_head", None), "weight", None) is None:
                             raise ValueError("Think mode requires a complete language-model head; this checkpoint is pruned.")
-                        result = model.t2i_generate(self.tokenizer, prompt, **kwargs)
+                        packed = any(hasattr(m, "quant_format") or type(m).__name__ in {"GGUFLinear", "QuantLinear"} for m in model.modules())
+                        batch_cfg = self.mode == "full" and not settings.fast and not self.adapter.handles and not packed
+                        result = model.t2i_generate(self.tokenizer, prompt, cfg_batching=batch_cfg, **kwargs)
                     else:
                         result = model.it2i_generate(self.tokenizer, prompt, [source.convert("RGB")], **kwargs)
-                    if callback(steps, steps):
+                    if callback(total_steps, total_steps):
                         raise Cancelled("Generation stopped; incomplete image discarded.")
                     if isinstance(result, tuple):
                         result = result[0]
