@@ -106,6 +106,28 @@ class GenerationTests(unittest.TestCase):
             generate(request, "model.gguf", Settings())
         self.fake.load.assert_not_called()
 
+    def test_color_only_edit_saves_source_lightness_with_generated_chroma(self):
+        self.p.width = self.p.height = 256
+        self.p.batch_size = self.p.n_iter = 1
+        source = Image.new("RGB", (256, 256), (70, 70, 70))
+        source.paste((170, 170, 170), (128, 0, 256, 256))
+        self.p.init_images = [source]
+        self.fake.generate.return_value = [Image.new("RGB", source.size, (105, 120, 160))]
+        result = generate(self.p, "model.gguf", Settings(color_only=True))
+        image = result.images[0]
+        dark, light = image.getpixel((10, 10)), image.getpixel((200, 10))
+        self.assertGreater(light[0] - dark[0], 70)
+        self.assertGreater(dark[2], dark[0])
+        self.assertIs(self.saved[0][0][0], image)
+        self.assertIn("Color-only edit: True", result.info)
+
+    def test_color_only_requires_same_size_source_before_load(self):
+        for sources in ([], [Image.new("RGB", (256, 256))]):
+            self.p.init_images = sources
+            with self.assertRaisesRegex(ValueError, "matching"):
+                generate(self.p, "model.gguf", Settings(color_only=True))
+        self.fake.load.assert_not_called()
+
     def test_txt2img_rejects_editing_image(self):
         class TxtRequest(types.SimpleNamespace):
             pass

@@ -11,5 +11,5 @@ lives outside this package in `pi_sensenova`.
 The official self-correction example uses `interleave_gen`, `think_mode=False`
 and `SYSTEM_MESSAGE_FOR_GEN`. This extension limits the model to two images and
 returns the last complete image. The model may return one image without a
-revision. This integration has CPU orchestration tests; U1.6 GPU generation and
-image quality have not been validated here.
+revision. The repository README records release-weight Forge GPU tests and
+the measured number of image passes.

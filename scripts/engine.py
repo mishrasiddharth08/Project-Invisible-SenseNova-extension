@@ -64,6 +64,8 @@ class Script(scripts.Script):
             with gr.Accordion("Advanced", open=False):
                 self_correct = gr.Checkbox(label="U1.6 infographic self-correction (txt2img)", value=False,
                                            visible=not is_img2img, elem_id=f"pi_self_correct_{suffix}")
+                color_only = gr.Checkbox(label="Color-only edit · keep source lighting and texture (same size)",
+                                         value=False, visible=is_img2img)
                 degrid = gr.Checkbox(label="DeGrid · reduce tiny grid patterns (optional)", value=False)
                 fast = gr.Checkbox(label="Use matching speed LoRA (U1.5: 8 steps; U1.6: 4 or 8)", value=False)
                 resources = gr.Textbox(label="Local resources folder · matching config/tokenizer or Looped-DiT FLAN-T5-Large", value="")
@@ -98,10 +100,10 @@ class Script(scripts.Script):
             QUALITY[tab] = (quality, [fast, natural, shift])
             LOOPED[tab] = (looped_quality, [fast, natural, think, loop_depth, adapter])
             bind_quality()
-        controls = [resources, memory, fast, adapter, natural, think, shift, degrid, loop_depth, self_correct]
+        controls = [resources, memory, fast, adapter, natural, think, shift, degrid, loop_depth, self_correct, color_only]
         assert len(controls) == len(UI_KEYS)
         for control, value in zip(controls, config.read()):
-            if control is self_correct:
+            if control is self_correct or control is color_only:
                 continue  # Opt in per request. Never restore across architectures.
             control.value = value
             control.change(config.save, inputs=controls, outputs=[], queue=True, show_progress="hidden")

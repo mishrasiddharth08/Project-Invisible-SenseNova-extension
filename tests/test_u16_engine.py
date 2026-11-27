@@ -112,6 +112,36 @@ class U16EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no complete image"):
             self.run_self_correct(empty=True)
 
+    def test_offloaded_preview_hook_runs_on_bound_sampler_owner(self):
+        model = FakeModel()
+        engine = Engine()
+        engine.model, engine.mode = model, "fast"
+
+        class OffloadWrapper:
+            def __getattr__(self, name):
+                return getattr(model, name)
+
+        def sample(*args, **kwargs):
+            pixels = torch.zeros(1, 3, 32, 32)
+            for _ in range(kwargs["num_steps"]):
+                model.unpatchify(pixels)
+            return pixels
+
+        model.t2i_generate = sample
+        frames = []
+        settings = types.SimpleNamespace(self_correct=False, fast=False, think=False, shift=3)
+        with (
+            patch.object(engine, "configure_adapter"),
+            patch.object(engine, "offload", return_value=contextlib.nullcontext(OffloadWrapper())),
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.reset_peak_memory_stats"),
+            patch("torch.cuda.max_memory_allocated", return_value=0),
+        ):
+            engine.generate(prompt="mug", width=32, height=32, steps=3, cfg=4,
+                            seed=7, settings=settings,
+                            preview_callback=lambda frame, step, total: frames.append(step))
+        self.assertEqual(frames, [1, 2, 3])
+
     def test_cfg_batching_only_dense_full_unadapted(self):
         for mode, fast, packed, adapted, expected in [
             ("full", False, False, False, True),
@@ -155,6 +185,33 @@ class U16EngineTests(unittest.TestCase):
                         settings=settings,
                     )
                 self.assertEqual(calls[0]["cfg_batching"], expected)
+
+    def test_second_generation_can_reuse_versioned_rotary_cache(self):
+        engine = Engine()
+        model = engine.model = FakeModel()
+        engine.mode = "full"
+
+        def sample(*args, **kwargs):
+            if hasattr(model, "rotary_table"):
+                self.assertGreaterEqual(model.rotary_table._version, 0)
+            else:
+                model.register_buffer("rotary_table", torch.ones(4))
+            self.assertFalse(torch.is_grad_enabled())
+            return torch.zeros(1, 3, 32, 32)
+
+        model.t2i_generate = sample
+        settings = types.SimpleNamespace(self_correct=False, fast=False, shift=3, think=False)
+        with (
+            torch.inference_mode(),
+            patch.object(engine, "configure_adapter"),
+            patch("torch.cuda.synchronize"),
+            patch("torch.cuda.reset_peak_memory_stats"),
+            patch("torch.cuda.max_memory_allocated", return_value=0),
+        ):
+            for _ in range(2):
+                engine.generate(prompt="poster", width=32, height=32, steps=2,
+                                cfg=4, seed=7, settings=settings)
+            self.assertTrue(torch.is_inference_mode_enabled())
 
     def test_selection_change_during_initial_load_cancels(self):
         engine = Engine()

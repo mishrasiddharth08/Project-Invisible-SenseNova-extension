@@ -76,7 +76,7 @@ class ReleaseSetupTests(unittest.TestCase):
             root = Path(tmp)
             model = self.weight(root / 'SenseNova-U1.6-8B-MoT.safetensors')
             resources = self.resources(root / 'SenseNova-U1.6-8B-MoT')
-            self.assertEqual(detect.resolve(model)[1], resources)
+            self.assertTrue(detect.resolve(model)[1].samefile(resources))
 
     def test_explicit_cross_release_resources_fail(self):
         with tempfile.TemporaryDirectory() as tmp:

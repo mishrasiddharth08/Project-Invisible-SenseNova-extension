@@ -25,6 +25,7 @@ def save(*values):
     Settings.from_ui(values)
     data = dict(zip(UI_KEYS, values), version=2)
     data['self_correct'] = False  # Per-request mode. Never inherit on another model.
+    data["color_only"] = False
     tmp = PATH.with_suffix(".tmp")
     with _LOCK:
         tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")

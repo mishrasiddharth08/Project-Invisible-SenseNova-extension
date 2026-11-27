@@ -236,7 +236,17 @@ class Engine:
             torch.cuda.reset_peak_memory_stats()
             started = time.perf_counter()
             try:
-                with self.offload() as model, torch.inference_mode(), progress(model, total_steps, callback, preview_callback, check_text=self_correct):
+                # Rotary tables survive requests. Offloading and reusing them requires
+                # normal tensor version counters, even under a caller's inference scope.
+                # The offload wrapper delegates bound methods to the underlying model.
+                # Hook that owner so every sampled step reaches Forge in streaming modes.
+                self.metrics.pop("self_correction_images", None)
+                with (
+                    torch.inference_mode(False),
+                    torch.no_grad(),
+                    self.offload() as model,
+                    progress(self.model, total_steps, callback, preview_callback, check_text=self_correct),
+                ):
                     kwargs = dict(image_size=(width, height), num_steps=steps, cfg_scale=cfg,
                                   timestep_shift=float(settings.shift), cfg_norm="none", cfg_interval=(0, 1),
                                   batch_size=1, seed=seed, think_mode=settings.think)
@@ -249,6 +259,7 @@ class Engine:
                             max_images=2, system_message=SYSTEM_MESSAGE_FOR_GEN, verbose=False, **kwargs)
                         if not revisions:
                             raise RuntimeError("Self-correction returned no complete image.")
+                        self.metrics["self_correction_images"] = len(revisions)
                         result = revisions[-1]
                     elif source is None:
                         if settings.think and getattr(getattr(model.language_model, "lm_head", None), "weight", None) is None:

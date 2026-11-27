@@ -17,9 +17,26 @@ package upgrades or changes to Forge core.
 | Fast draft | Select the matching official **Python** 4-step or 8-step LoRA file in Advanced, enable Fast, set its exact step count and CFG 1. |
 | Low memory | Start with Auto. Native FP8 and INT8 ConvRot require full GPU residency and matching tokenizer/config alongside the single file. Packed GGUF uses the separate streaming path. |
 
-The official model card reports better aesthetic ratings and fewer infographic text errors. These are upstream results. Full-weight Forge image quality, GPU speed, VRAM and individual conversions still need measurement. Official U1.6 GGUF releases include Q4_0, Q6_K and Q8_0. INT4 ConvRot is unverified. Use the original sharded BF16 release first for self-correction. [Model and research](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT) · [Speed adapters](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-LoRAs) · [Pinned runtime](https://github.com/OpenSenseNova/SenseNova-U1/tree/d2d9bd1426670bc46b5a344b7da4b9a888b8d6df)
+The official model card reports better aesthetic ratings and fewer infographic text errors. The Forge measurements below use the original sharded BF16 release. U1.6 GGUF, native FP8/INT8 and INT4 ConvRot remain outside this GPU test. [Model and research](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT) · [Speed adapters](https://huggingface.co/sensenova/SenseNova-U1.6-8B-MoT-LoRAs) · [Pinned runtime](https://github.com/OpenSenseNova/SenseNova-U1/tree/d2d9bd1426670bc46b5a344b7da4b9a888b8d6df)
 
-**Compatibility checks, November 27.** 89 offline tests passed and one CUDA test was skipped. A tiny model built from the U1.6 config produced two images on CPU with identical final tensors when previews were switched on or off. Tiny U1 A3B base and SFT models exercised both expert branches and reloaded from shards. Four existing checkpoints passed local identification checks: U1.5 Q8_0 GGUF, tagged U1.5 INT8 ConvRot and Looped-DiT B16/B32.
+### Real Forge results · November 27, 2026
+
+RTX 5090, Windows, Forge Neo `6d5aa3bc0c93`, PyTorch 2.13.0+cu130 and Transformers 4.57.6. These are individual warm HTTP generation times at 1024 × 1024, batch 1, seed 40827, Auto memory and live previews. Peak VRAM is whole-card usage sampled roughly once per second. A fresh server took 30.3 seconds for its first base image with weights already on disk.
+
+| U1.6 mode | Time | Peak VRAM |
+| --- | ---: | ---: |
+| txt2img, 50 steps / CFG 4 | 15.7 s | 19.4 GiB |
+| img2img, 50 steps / CFG 4 | 16.2 s | 20.1 GiB |
+| Color-only edit, 50 steps / CFG 4 | 16.4 s | 20.1 GiB |
+| Poster self-correction, one image pass | 18.0 s | 20.8 GiB |
+| Official Python 4-step LoRA / CFG 1 | 3.2 s | 19.4 GiB |
+| Official Python 8-step LoRA / CFG 1 | 4.0 s | 19.4 GiB |
+
+The 50-step mug showed more ceramic and wood texture than the speed adapters. The portrait retained fine lines and stubble. The poster spelled “NIGHT MARKET” and “OPEN 8 PM” correctly. The model may accept its first image. Saved parameters report the number of image passes. Three real self-correction runs returned one image each, including the upstream 2048 × 2048 example (119.4 s, 31.1 GiB). A second image pass was exercised with a tiny test model only. All 27 API outputs matched the pixels and parameters of their Forge-saved PNGs.
+
+The ordinary mug edit changed red to blue and exaggerated contrast. For a recolor at the original size, enable **img2img → Advanced → Color-only edit**. It combines the source's CIELAB lightness with the generated color channels. On the mug and apron examples this preserved wood grain and facial detail. Use ordinary img2img for changes to shape, lighting, or composition.
+
+Older release weights also rendered through Forge: original U1 8B BF16, U1.5 Q8_0 GGUF (including editing and its 8-step adapter), tagged U1.5 INT8 ConvRot, and Looped-DiT B16/B32. A3B coverage uses tiny CPU models and shard reload checks.
 
 The catalogue also includes experimental U1 Infographic, Interleaved and 8-step-preview snapshots, and U1.5 Preview and TailSteer. These use the standard generation or instruction-edit route. Dedicated TailSteer controls and the full upstream chat workflow are outside this interface. A3B requires a complete local BF16 snapshot. Its quantized variants remain unverified.
 

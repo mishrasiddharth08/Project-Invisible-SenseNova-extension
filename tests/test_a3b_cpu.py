@@ -5,13 +5,11 @@ SFT 9903bbe7423ceb8bbe160ad15f16c26094504f9a. No checkpoint weights downloaded.
 """
 
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 
-os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "vendor/SenseNova-U1/src"))
 

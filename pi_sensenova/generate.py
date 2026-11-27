@@ -9,6 +9,18 @@ from .detect import is_looped, release_version
 from .speed import validate_speed
 
 
+def preserve_lightness(source, generated):
+    """Keep the source structure for a user-requested chroma-only edit."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    source_lab = cv2.cvtColor(np.asarray(source.convert("RGB")), cv2.COLOR_RGB2LAB)
+    edited_lab = cv2.cvtColor(np.asarray(generated.convert("RGB")), cv2.COLOR_RGB2LAB)
+    edited_lab[:, :, 0] = source_lab[:, :, 0]
+    return Image.fromarray(cv2.cvtColor(edited_lab, cv2.COLOR_LAB2RGB))
+
+
 def generate(p, checkpoint, settings):
     from modules import shared, processing, images as host_images
     try:
@@ -56,6 +68,8 @@ def generate(p, checkpoint, settings):
         if steps < 1 or not 1 <= cfg <= 20:
             raise ValueError("SenseNova requires at least one step and CFG between 1 and 20.")
         sources = getattr(p, "init_images", None) or []
+        if settings.color_only and (len(sources) != 1 or sources[0].size != (width, height)):
+            raise ValueError("Color-only editing needs one img2img source matching the output width and height.")
         if settings.self_correct and (sources or looped or settings.fast or settings.think):
             raise ValueError("Self-correction requires U1.6 base txt2img with Fast and Think disabled.")
         if sources and looped:
@@ -154,8 +168,14 @@ def generate(p, checkpoint, settings):
                             f"Loop depth: {int(settings.loop_depth)}, Memory: {engine.mode}, "
                             f"Natural photo: {settings.natural}, DeGrid: {settings.degrid}, "
                             f"Runtime: {engine.metrics.get('upstream_revision', '')}")
+                if settings.color_only:
+                    image = preserve_lightness(sources[0], image)
+                    info += ", Color-only edit: True"
                 if settings.self_correct:
                     info += ", U1.6 self-correction: enabled"
+                    passes = engine.metrics.get("self_correction_images")
+                    if isinstance(passes, int):
+                        info += f", Image passes: {passes}"
                 image.info["parameters"] = info
                 if shared.opts.samples_save and not p.do_not_save_samples:
                     host_images.save_image(image, p.outpath_samples, "", seed=seed, prompt=prompt,
